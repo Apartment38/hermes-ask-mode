@@ -1,0 +1,26 @@
+name: ask-mode
+version: "0.1.0"
+description: "Read-only codebase Q&A with /ask. Allows file reads, file search, and web lookup while denying other model tool calls by default."
+kind: standalone
+requires_hermes: ">=0.23.5"
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - post_llm_call
+  - on_session_reset
+config_schema:
+  allow_files:
+    type: bool
+    default: true
+    label: File reads and search
+    description: Allow Hermes' built-in file inspection tools in Ask mode.
+  allow_web:
+    type: bool
+    default: true
+    label: Web search and page lookup
+    description: Allow web_search and web_extract in Ask mode. Queries and URLs leave Hermes for the configured web provider.
+  extra_allowed_tools:
+    type: list
+    default: []
+    label: Extra trusted read-only tools (advanced)
+    description: Exact registered tool names only. Add a tool only after verifying it is read-only for every input. This does not override built-in restrictions or enable a tool in Hermes.
