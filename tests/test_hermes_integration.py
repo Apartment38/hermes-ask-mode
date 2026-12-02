@@ -4,11 +4,36 @@ import json
 import os
 import shutil
 import subprocess
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+QUESTION = "Where does the inline fixture load its config?"
+ANSWER = "The config is loaded from sample.txt:1."
+INLINE_TEXT = "[Ask Mode: read-only question]\n" + QUESTION
+
+NETWORK_GUARD = r"""
+import os
+import socket
+import sys
+
+loopback_port = int(os.environ.get("ASK_TEST_MODEL_PORT", "0"))
+
+def local_model_only(event, args):
+    if event == "socket.getaddrinfo":
+        address = args[:2]
+    elif event in {"socket.connect", "socket.sendto"} and args[0].family in {socket.AF_INET, socket.AF_INET6}:
+        address = args[1][:2]
+    else:
+        return
+    if not loopback_port or address != ("127.0.0.1", loopback_port):
+        raise RuntimeError(f"Unexpected network access from Hermes integration probe: {address!r}")
+
+sys.addaudithook(local_model_only)
+"""
 
 HOST_TEST = r"""
 import json
@@ -77,13 +102,28 @@ for name in ("web_search", "web_extract"):
     assert directive is None, (name, directive)
 
 # Verify that /ask off cannot relax a turn that started under Ask.
+owner.api_mode = "chat_completions"
+owner._voice_turn_pending = False
+with bind_subagent_parent(owner):
+    decision = invoke_hook("pre_llm_call", session_id=sid, turn_id="interrupted-turn")
+assert any(isinstance(item, dict) and "path:line" in item.get("context", "") for item in decision), decision
 assert "Ask mode is off" in invoke_plugin_command(command, "off", session_id=sid, session_key=route)
+invoke_hook("post_llm_call", session_id=sid, turn_id="test-turn")
 blocked = call("write_file", {"path": str(target), "content": "no"})
 assert "Ask mode blocked" in blocked.get("error", ""), blocked
 assert not target.exists()
-invoke_hook("post_llm_call", session_id=sid, turn_id="test-turn")
-allowed = call("write_file", {"path": str(target), "content": "regular turn"}, turn="after-off")
-assert target.read_text(encoding="utf-8") == "regular turn", allowed
+invoke_hook("on_session_end", session_id=sid, turn_id="test-turn", completed=True, interrupted=False)
+allowed = call("write_file", {"path": str(target), "content": "normal finalization"})
+assert target.read_text(encoding="utf-8") == "normal finalization", allowed
+
+interrupted_target = Path("no-write-until-interrupted.txt").resolve()
+write_args = {"path": str(interrupted_target), "content": "interrupted finalization"}
+blocked = call("write_file", write_args, turn="interrupted-turn")
+assert "Ask mode blocked" in blocked.get("error", ""), blocked
+assert not interrupted_target.exists(), "normal finalization unlatched a different live turn"
+invoke_hook("on_session_end", session_id=sid, turn_id="interrupted-turn", completed=False, interrupted=True)
+allowed = call("write_file", write_args, turn="interrupted-turn")
+assert interrupted_target.read_text(encoding="utf-8") == "interrupted finalization", allowed
 
 assert "Ask mode is on" in invoke_plugin_command(command, "on", session_id=sid, session_key=route)
 other = invoke_plugin_command(command, "status", session_id="stored-session-b", session_key="other-route")
@@ -125,7 +165,9 @@ async def gateway_probe():
         created = await rpc("session.create", request_id="ask-gui", source="gui", toolsets=[], cwd=str(Path.cwd()))
         gui = created["result"]["session_id"]
         turned_on = await rpc("slash.exec", session_id=gui, command="ask Where does config load?")
-        assert "send your question as the next message" in turned_on["result"]["output"], turned_on
+        assert turned_on["result"]["output"] == (
+            "Ask mode is on for this session. Inline submission unavailable; send your question as the next message."
+        ), turned_on
         status = await rpc("slash.exec", session_id=gui, command="ask status")
         assert "Ask mode is on" in status["result"]["output"], status
         physical = await runner.async_session_store.lookup_by_session_key(authority.sessions[gui].route)
@@ -143,8 +185,125 @@ async def gateway_probe():
 asyncio.run(gateway_probe())
 """
 
+INLINE_GATEWAY_TEST = r"""
+import asyncio
+from pathlib import Path
 
-def test_installed_hermes_command_and_tool_dispatch(tmp_path):
+from gateway.run import GatewayRunner
+from gateway.session_authority import initialize_session_authority
+from gateway.session_controls import AuthorityConnection
+from hermes_cli.plugins import discover_plugins
+
+
+async def gateway_probe():
+    discover_plugins()
+    runner = GatewayRunner()
+    authority = await initialize_session_authority(runner, profile_id=os.environ["HERMES_HOME"], instance_id="ask-inline")
+    client = AuthorityConnection(authority, object(), {"user_id": "owner", "provider": "fixture"}, operator=True)
+    loop = asyncio.get_running_loop()
+    runner._gateway_loop = loop
+    runner._running = True
+    runner._install_plugin_message_injector()
+    try:
+        async def rpc(method, **params):
+            reply = await client.dispatch({"id": method, "method": method, "params": params})
+            assert "result" in reply, reply
+            return reply["result"]
+
+        created = await rpc("session.create", request_id="ask-inline", source="gui", toolsets=["file"], cwd=str(Path.cwd()))
+        sid = created["session_id"]
+        live = authority.sessions[sid]
+        completed = asyncio.Queue()
+
+        def observe(frame):
+            event = frame["params"]
+            if event["type"] == "message.complete":
+                loop.call_soon_threadsafe(completed.put_nowait, event["payload"])
+
+        live.event_stream.observers.add(observe)
+        scheduled = await rpc("slash.exec", session_id=sid, command="/ask " + os.environ["ASK_TEST_QUESTION"])
+        assert scheduled["output"] == (
+            "Ask mode is on for this session. Hermes accepted the question for scheduling."
+        ), scheduled
+
+        terminal = await asyncio.wait_for(completed.get(), timeout=15)
+        assert terminal["status"] == "complete" and terminal["outcome"] == "completed", terminal
+        receipt = await asyncio.to_thread(authority.persistence.admissions.get, admission_id=terminal["admission_id"])
+        assert receipt.status == "terminal" and receipt.target_session_id == sid, receipt
+        assert receipt.payload["text"] == os.environ["ASK_TEST_INLINE_TEXT"], receipt
+        transcript = await rpc("session.resume", session_id=sid)
+        assert any(m["role"] == "assistant" and m.get("content") == os.environ["ASK_TEST_ANSWER"]
+                   for m in transcript["messages"]), transcript["messages"]
+        assert not Path("inline-no-write.txt").exists(), "the injected turn's write handler ran"
+    finally:
+        runner._clear_plugin_message_injector()
+        runner._running = False
+        await client.close()
+
+
+asyncio.run(gateway_probe())
+"""
+
+
+class ScriptedModel(BaseHTTPRequestHandler):
+    """Script a real Chat Completions tool round, then a final answer."""
+
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append((self.path, body))
+        message = {"role": "assistant", "content": ANSWER}
+        finish = "stop"
+        if len(self.server.requests) == 1:
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_ask_test_write",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps(
+                                {"path": self.server.target, "content": "do not write"}
+                            ),
+                        },
+                    }
+                ],
+            }
+            finish = "tool_calls"
+        response = {
+            "id": "ask-fixture",
+            "model": "ask-fixture-model",
+            "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+        }
+        if body.get("stream"):
+            for i, call in enumerate(message.get("tool_calls", [])):
+                call["index"] = i
+            response["choices"] = [
+                {"index": 0, "delta": message, "finish_reason": finish}
+            ]
+            payload = (
+                "data: " + json.dumps(response) + "\n\ndata: [DONE]\n\n"
+            ).encode()
+            content_type = "text/event-stream"
+        else:
+            response["choices"] = [
+                {"index": 0, "message": message, "finish_reason": finish}
+            ]
+            payload = json.dumps(response).encode()
+            content_type = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+@pytest.fixture
+def hermes_host(tmp_path):
     source = os.getenv("HERMES_TEST_SOURCE")
     python = os.getenv("HERMES_TEST_PYTHON")
     if not source or not python:
@@ -158,13 +317,9 @@ def test_installed_hermes_command_and_tool_dispatch(tmp_path):
     shutil.copytree(
         ROOT, installed, ignore=shutil.ignore_patterns(".*", "__pycache__", "tests")
     )
-    (home / "config.yaml").write_text(
-        json.dumps(
-            {
-                "plugins": {"enabled": ["ask-mode"], "isolation": "in_process"},
-                "terminal": {"backend": "local"},
-            }
-        ),
+    # An offline catalog seed prevents provider/vision metadata discovery from making a request.
+    (home / "models_dev_cache.json").write_text(
+        json.dumps({"ask-fixture": {"id": "ask-fixture", "env": [], "models": {}}}),
         encoding="utf-8",
     )
     workdir = tmp_path / "workspace"
@@ -177,15 +332,82 @@ def test_installed_hermes_command_and_tool_dispatch(tmp_path):
         "PYTHONPATH": os.path.abspath(source),
         "TMPDIR": str(tmp_path),
     }
-    probe = tmp_path / "probe.py"
-    probe.write_text(HOST_TEST, encoding="utf-8")
-    result = subprocess.run(
-        [python, str(probe)],
-        env=env,
-        cwd=workdir,
-        text=True,
-        capture_output=True,
-        timeout=45,
-        check=False,
+
+    def run(script, *, config=None, extra_env=None):
+        profile = {
+            "plugins": {"enabled": ["ask-mode"], "isolation": "in_process"},
+            "terminal": {"backend": "local"},
+            **(config or {}),
+        }
+        (home / "config.yaml").write_text(json.dumps(profile), encoding="utf-8")
+        probe = tmp_path / "probe.py"
+        probe.write_text(NETWORK_GUARD + script, encoding="utf-8")
+        result = subprocess.run(
+            [python, str(probe)],
+            env={**env, **(extra_env or {})},
+            cwd=workdir,
+            text=True,
+            capture_output=True,
+            timeout=45,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    return run
+
+
+def test_installed_hermes_command_and_tool_dispatch(hermes_host):
+    hermes_host(HOST_TEST)
+
+
+def test_installed_hermes_delivers_consented_inline_ask(hermes_host, tmp_path):
+    with ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel) as model:
+        model.requests = []
+        model.target = str(tmp_path / "workspace" / "inline-no-write.txt")
+        url = f"http://127.0.0.1:{model.server_port}/v1"
+        thread = Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        try:
+            hermes_host(
+                INLINE_GATEWAY_TEST,
+                config={
+                    "plugins": {
+                        "enabled": ["ask-mode"],
+                        "isolation": "in_process",
+                        "entries": {"ask-mode": {"allow_gateway_injection": True}},
+                    },
+                    "model": {
+                        "provider": "custom",
+                        "default": "ask-fixture-model",
+                        "base_url": url,
+                        "context_length": 128000,
+                    },
+                    "auxiliary": {"title_generation": {"enabled": False}},
+                    "streaming": {"enabled": False},
+                },
+                extra_env={
+                    "OPENAI_API_KEY": "loopback-only",
+                    "OPENAI_BASE_URL": url,
+                    "ASK_TEST_MODEL_PORT": str(model.server_port),
+                    "ASK_TEST_QUESTION": QUESTION,
+                    "ASK_TEST_INLINE_TEXT": INLINE_TEXT,
+                    "ASK_TEST_ANSWER": ANSWER,
+                },
+            )
+        finally:
+            model.shutdown()
+            thread.join(timeout=2)
+
+    assert [path for path, _ in model.requests] == ["/v1/chat/completions"] * 2
+    first, second = [body for _, body in model.requests]
+    [question] = [m["content"] for m in first["messages"] if m["role"] == "user"]
+    # Hermes appends the pre_llm_call context to the actual user turn.
+    assert question.startswith(INLINE_TEXT + "\n\nAsk mode is active for this turn."), (
+        question
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert "write_file" in {tool["function"]["name"] for tool in first["tools"]}
+    [tool_result] = [m for m in second["messages"] if m["role"] == "tool"]
+    assert tool_result["tool_call_id"] == "call_ask_test_write"
+    assert "Ask mode blocked" in json.loads(tool_result["content"])["error"], (
+        tool_result
+    )

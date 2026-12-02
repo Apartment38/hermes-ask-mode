@@ -77,7 +77,7 @@ class AskMode:
     def register(self):
         self.ctx.register_hook("pre_llm_call", self.pre_llm_call)
         self.ctx.register_hook("pre_tool_call", self.pre_tool_call)
-        self.ctx.register_hook("post_llm_call", self.post_llm_call)
+        self.ctx.register_hook("on_session_end", self.on_session_end)
         self.ctx.register_hook("on_session_reset", self.on_session_reset)
         self.ctx.register_command(
             "ask",
@@ -143,7 +143,7 @@ class AskMode:
                 if self.ctx.inject_message(
                     _INLINE_PREFIX + text, session_key=session_key
                 ):
-                    return status_text + " Question queued."
+                    return status_text + " Hermes accepted the question for scheduling."
             except Exception as exc:  # noqa: BLE001 - host injection failures leave Ask on.
                 _LOG.debug("Ask inline submission unavailable (%s)", type(exc).__name__)
         return (
@@ -190,9 +190,12 @@ class AskMode:
             "Ask mode blocked this tool. Answer with read-only tools, or let the user exit with `/ask off`."
         )
 
-    def post_llm_call(self, *, turn_id="", **kwargs):
-        with self._lock:
-            self._protected_turns.discard(turn_id)
+    def on_session_end(self, *, turn_id="", **kwargs):
+        # Turn finalization also runs after interruption. Older exit events can
+        # omit the turn ID; they do not identify a restriction we can release.
+        if turn_id:
+            with self._lock:
+                self._protected_turns.discard(turn_id)
 
     def on_session_reset(self, *, old_session_id="", session_id="", **kwargs):
         # Different Hermes surfaces name the retired session differently. Never

@@ -66,8 +66,11 @@ def test_inline_question_is_forwarded_to_the_calling_route_after_locking(context
         return True
 
     context.inject_message = inject
-    assert "Ask mode is on" in context.commands["ask"](
+    reply = context.commands["ask"](
         "Where is config loaded?", session_id="a", session_key="route-a"
+    )
+    assert reply == (
+        "Ask mode is on for this session. Hermes accepted the question for scheduling."
     )
 
 
@@ -96,7 +99,7 @@ def test_already_queued_inline_question_remains_protected_after_off(context):
         gate(tool_name="write_file", session_id="a", turn_id="queued")["action"]
         == "block"
     )
-    context.hooks["post_llm_call"](turn_id="queued")
+    context.hooks["on_session_end"](turn_id="queued")
     assert "mode is off" in command("status", session_id="a")
     assert gate(tool_name="write_file", session_id="a", turn_id="future") is None
 
@@ -125,7 +128,7 @@ def test_followups_stay_active_but_other_sessions_and_profiles_do_not(context):
         "path:line"
         in context.hooks["pre_llm_call"](session_id="a", turn_id="one")["context"]
     )
-    context.hooks["post_llm_call"](session_id="a", turn_id="one")
+    context.hooks["on_session_end"](session_id="a", turn_id="one")
     assert context.hooks["pre_llm_call"](session_id="a", turn_id="two")["context"]
     assert (
         context.hooks["pre_tool_call"](
@@ -153,16 +156,24 @@ def test_followups_stay_active_but_other_sessions_and_profiles_do_not(context):
     )
 
 
-def test_off_does_not_unlock_an_inflight_ask_turn(context):
-    context.commands["ask"]("on", session_id="a")
-    context.hooks["pre_llm_call"](session_id="a", turn_id="one")
-    context.commands["ask"]("off", session_id="a")
+def test_interrupted_turn_only_releases_its_own_restriction(context):
+    command = context.commands["ask"]
+    for session, turn in [("a", "one"), ("b", "two")]:
+        command("on", session_id=session)
+        context.hooks["pre_llm_call"](session_id=session, turn_id=turn)
+        command("off", session_id=session)
+
     gate = context.hooks["pre_tool_call"]
+    end = context.hooks["on_session_end"]
+    end(session_id="a")  # Exit events without a turn ID cannot release a latch.
     assert (
         gate(tool_name="write_file", session_id="a", turn_id="one")["action"] == "block"
     )
-    context.hooks["post_llm_call"](session_id="a", turn_id="one")
-    assert gate(tool_name="write_file", session_id="a", turn_id="two") is None
+    end(session_id="a", turn_id="one", interrupted=True)
+    assert gate(tool_name="write_file", session_id="a", turn_id="one") is None
+    assert (
+        gate(tool_name="write_file", session_id="b", turn_id="two")["action"] == "block"
+    )
 
 
 def test_reset_does_not_carry_the_lock_to_the_new_session(context):
@@ -173,7 +184,9 @@ def test_reset_does_not_carry_the_lock_to_the_new_session(context):
     assert gate(tool_name="write_file", session_id="b") is None
 
 
-@pytest.mark.parametrize("mode", ["codex_app_server", "unknown", None])
+@pytest.mark.parametrize(
+    "mode", ["codex_app_server", "bedrock_converse", "unknown", None]
+)
 def test_unverified_runtimes_are_vetoed_before_inference(mode):
     ctx = Context()
     make_mode(ctx, runtime_mode=lambda session_id: mode).register()
