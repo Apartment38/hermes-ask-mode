@@ -213,6 +213,29 @@ def test_compression_segments_share_mode_but_forks_do_not():
     )
 
 
+@pytest.mark.parametrize(("enter", "leave"), [("a", "w"), ("am", "wm")])
+def test_aliases_toggle_ask_without_submitting_a_question(context, enter, leave):
+    gate = context.hooks["pre_tool_call"]
+    assert "Ask mode is on" in context.commands[enter]("", session_id="a")
+    assert gate(tool_name="write_file", session_id="a")["action"] == "block"
+    assert gate(tool_name="write_file", session_id="another") is None
+    context.hooks["pre_llm_call"](session_id="a", turn_id="running")
+    assert "Ask mode is off" in context.commands[leave]("", session_id="a")
+    assert (
+        gate(tool_name="write_file", session_id="a", turn_id="running")["action"]
+        == "block"
+    )
+    assert gate(tool_name="write_file", session_id="a", turn_id="next") is None
+    assert context.injections == []
+
+
+@pytest.mark.parametrize("name", ["a", "am", "w", "wm"])
+def test_aliases_reject_arguments_without_changing_mode(context, name):
+    assert "Usage:" in context.commands[name]("unexpected", session_id="a")
+    assert context.state.values == {}
+    assert context.injections == []
+
+
 def test_command_registration_does_not_offer_the_model_a_mode_toggle(context):
     # The fixture only implements slash registration; invoking register_tool would fail here.
-    assert set(context.commands) == {"ask"}
+    assert set(context.commands) == {"ask", "a", "am", "w", "wm"}

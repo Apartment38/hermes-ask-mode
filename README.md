@@ -24,6 +24,8 @@ Use a fresh session after enabling, or restart the owning Hermes process if the 
 | `/ask status` | Show whether Ask is on and what the policy permits. |
 | `/ask off` | Return new turns to the session's usual permissions. Already-running Ask turns and queued `/ask <question>` requests stay read-only. |
 
+Use `/a` (ask) or `/am` (ask mode) in place of `/ask on`. Use `/w` (write) or `/wm` (write mode) in place of `/ask off`. The shortcuts take no arguments. The write shortcuts only turn Ask off; they do not grant permissions beyond the session's usual settings.
+
 Follow-up messages stay in Ask mode. A new session starts with Ask off. Ask uses the current project as its starting point and asks the model to cite `path:line` and link web sources. It does not generate or approve implementation plans. If you use Plan Mode in the same session, both plugins' restrictions apply; turn off Ask before implementing.
 
 Desktop, TUI, and messaging hosts may require consent to queue the text following `/ask`. If inline submission is unavailable, Ask stays on and tells you to send the question as the next message. To allow inline submission on a host that requires this consent:

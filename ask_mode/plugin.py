@@ -1,6 +1,7 @@
 """Slash commands and dispatch guards for Ask Mode."""
 
 import logging
+from functools import partial
 from hashlib import sha256
 from threading import RLock
 
@@ -85,6 +86,17 @@ class AskMode:
             args_hint="[on | off | status | <question>]",
             argument_mode="text",
         )
+        for name, verb in (("a", "on"), ("am", "on"), ("w", "off"), ("wm", "off")):
+            self.ctx.register_command(
+                name,
+                partial(self._command_alias, name, verb),
+                f"Alias for /ask {verb}.",
+            )
+
+    def _command_alias(self, name, verb, raw_args, *, session_id=""):
+        if raw_args.strip():
+            return f"Usage: `/{name}` (alias for `/ask {verb}`; no arguments)."
+        return self.command(verb, session_id=session_id)
 
     def _key(self, session_id):
         anchor = self._session_anchor(session_id)
@@ -102,7 +114,10 @@ class AskMode:
         text = raw_args.strip()
         verb = text.lower()
         if verb in {"help", "--help"}:
-            return "Usage: `/ask <question>`, `/ask on`, `/ask status`, `/ask off`."
+            return (
+                "Usage: `/ask <question>`, `/ask on` (`/a`, `/am`), "
+                "`/ask status`, `/ask off` (`/w`, `/wm`)."
+            )
         try:
             key = self._key(session_id)
             with self._lock:

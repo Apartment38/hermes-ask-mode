@@ -131,6 +131,12 @@ async def gateway_probe():
         physical = await runner.async_session_store.lookup_by_session_key(authority.sessions[gui].route)
         directive, _ = get_pre_tool_call_directive("write_file", {}, session_id=physical.session_id)
         assert directive == "block"
+
+        for shortcut, expected in (("w", "off"), ("a", "on"), ("wm", "off"), ("am", "on")):
+            reply = await rpc("slash.exec", session_id=gui, command=shortcut)
+            assert f"Ask mode is {expected}" in reply["result"]["output"], reply
+            directive, _ = get_pre_tool_call_directive("write_file", {}, session_id=physical.session_id)
+            assert directive == ("block" if expected == "on" else None), reply
     finally:
         await client.close()
 
