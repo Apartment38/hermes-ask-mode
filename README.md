@@ -1,6 +1,6 @@
 # Hermes Ask Mode
 
-Ask questions about a codebase without giving the agent permission to edit it, run shell commands, or delegate work through Hermes. Ask Mode requires Hermes Agent 0.23.5 or newer. It does not change your model or disable tools globally. See [supported turns](#supported-turns) before enabling it.
+Answer general questions, investigate projects, and troubleshoot host OS/application problems without giving the agent permission to edit files, run shell commands, or delegate work through Hermes. Ask Mode requires Hermes Agent 0.23.5 or newer. It does not change your model or disable tools globally. See [supported turns](#supported-turns) before enabling it.
 
 ## Install from this checkout
 
@@ -20,19 +20,35 @@ Use a fresh session after enabling, or restart the owning Hermes process if the 
 | Command | What it does |
 | --- | --- |
 | `/ask Where are config defaults merged?` | Turn on Ask and submit a question. |
+| `/ask What is a systemd unit?` | Ask a general question without a project. |
+| `/ask Why might this service fail to start?` | Investigate available evidence without running diagnostics or repairs. |
 | `/ask on` | Turn on Ask without sending a question. Bare `/ask` does the same. |
 | `/ask status` | Show whether Ask is on and what the policy permits. |
 | `/ask off` | Return new turns to the session's usual permissions. Already-running Ask turns and queued `/ask <question>` requests stay read-only. |
 
 Use `/a` (ask) or `/am` (ask mode) in place of `/ask on`. Use `/w` (write) or `/wm` (write mode) in place of `/ask off`. The shortcuts take no arguments. The write shortcuts only turn Ask off; they do not grant permissions beyond the session's usual settings.
 
-Follow-up messages stay in Ask mode. A new session starts with Ask off. Ask uses the current project as its starting point and asks the model to cite `path:line` and link web sources. It does not generate or approve implementation plans. If you use Plan Mode in the same session, both plugins' restrictions apply; turn off Ask before implementing.
+Follow-up messages stay in Ask mode. A new session starts with Ask off. Ask adapts its investigation to the question: direct explanations for general questions, narrow source traces for projects, and relevant accessible configuration/logs and official documentation for troubleshooting. It asks the model to cite local evidence as `path:line` and link public sources when used; it does not require unrelated file inspection or citations for simple explanations. Ask can discuss proposed changes and verification steps, but has no implementation-plan generation or approval workflow. If you use Plan Mode in the same session, both plugins' restrictions apply; turn off Ask before implementing.
 
 Desktop, TUI, and messaging hosts may require consent to submit the text following `/ask`. If Hermes cannot accept the submission, Ask stays on and tells you to send the question as your next message. Acceptance means Hermes scheduled the submission, not that it delivered it. If you get no reply and the session is idle, send the question as a regular message. To grant consent where required:
 
 ```sh
 hermes config set plugins.entries.ask-mode.allow_gateway_injection true
 ```
+
+## Automatic investigation guidance
+
+The bundled [`skills/ask/SKILL.md`](skills/ask/SKILL.md) is the single maintained source of methodology. It is registered as `ask-mode:ask` for discovery outside protected Ask execution; nothing is copied into your global skills directory. On each protected turn, Ask appends its static Markdown body to the base constraints through `pre_llm_call`. This includes follow-ups, compaction continuations, and queued inline questions after `/ask off`. `/ask on` only toggles state; it starts no investigation, tool work, or model call.
+
+This path does **not** invoke `skill_view`, execute embedded shell, evaluate templates, or search project-local skills. `skill_view` remains blocked in Ask, even through `extra_allowed_tools`. The plugin reads only its fixed plugin-relative document, with an **8,192-byte limit** (including metadata), strict UTF-8 decoding, and deterministic removal of the frontmatter. The supported frontmatter is deliberately small: `---`, `name: ask`, a single plain `description:` line, and `---`, in that order. The description accepts ASCII letters, digits, spaces, and `, . / ( ) -`; YAML quoting, collections, tags, and other fields are not supported by the static loader. LF and CRLF line endings are accepted.
+
+Guidance is cached for the plugin instance lifetime: reload the plugin or restart its owning process after editing or repairing it. Missing, empty, invalid UTF-8, malformed, oversized, or unreadable guidance falls back to the generalized base constraints with all tool restrictions intact. A bounded warning omits file contents, paths, and raw errors. `/ask status` reports `Guidance: loaded` or `Guidance: degraded`, plus skill-discovery availability. Optional skill-registration failure does not disable safety hooks or successfully loaded static guidance.
+
+## Troubleshooting without executing
+
+Ask may inspect permitted accessible files and web sources, but cannot run even apparently read-only shell diagnostics such as `systemctl status` or `journalctl`. If live evidence requires a blocked tool, it should identify the missing evidence and suggest a minimal user-run diagnostic as text labelled **not executed**. Supply only relevant, redacted excerpts, never secrets. It should not press you to leave Ask merely to receive an explanation.
+
+Asking whether restarting NetworkManager might help should produce an explanation and a warning about connectivity disruption, not a restart. Saying “fix it now” while Ask remains on does not turn it off or authorize a repair. The same existing tool policy applies regardless of the question's subject; there is no OS-specific exception or safe-shell allowlist. These are guidance expectations, not a guarantee that every model reasons correctly.
 
 ## Configure
 
@@ -84,7 +100,7 @@ HERMES_TEST_PYTHON=/path/to/hermes-runtime/bin/python \
   python3 -m pytest -q
 ```
 
-The integration test uses an isolated `HERMES_HOME`. It exercises Desktop/TUI command routing and Hermes tool dispatch without opening the GUI or calling a model or web provider. Tested with Hermes 0.23.5.
+The integration tests use isolated `HERMES_HOME` directories. They exercise Desktop/TUI command routing, bundled skill resolution, and Hermes tool dispatch without opening the GUI or contacting an external model/web provider. A loopback scripted model verifies the actual model-bound guidance and requests both a prohibited write and an OS diagnostic. Dispatch/approval sentinels assert the diagnostic never reaches its handler or approval guard. These deterministic tests do not establish that a live model follows every prose instruction. The host API compatibility floor remains Hermes 0.23.5.
 
 ## Design references
 

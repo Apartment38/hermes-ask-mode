@@ -43,7 +43,7 @@ from types import SimpleNamespace
 from agent.subagent_lifecycle import bind_subagent_parent
 from hermes_cli.lifecycle import invoke_hook
 from hermes_cli.plugin_command_dispatch import invoke_plugin_command
-from hermes_cli.plugins import discover_plugins, get_plugin_command_handler
+from hermes_cli.plugins import discover_plugins, get_plugin_command_handler, get_plugin_manager
 from model_tools import handle_function_call
 from tui_gateway import server
 
@@ -51,6 +51,11 @@ from tui_gateway import server
 discover_plugins()
 command = get_plugin_command_handler("ask")
 assert command is not None, "plugin discovery did not register /ask"
+skill = get_plugin_manager().find_plugin_skill("ask-mode:ask")
+assert skill is not None and skill.is_file(), "bundled skill not registered"
+assert skill.parts[-3:] == ("skills", "ask", "SKILL.md"), skill
+[metadata] = [entry for entry in get_plugin_manager().list_plugin_skill_metadata() if entry["name"] == "ask-mode:ask"]
+assert metadata["description"] == skill.read_text(encoding="utf-8").split("description: ", 1)[1].splitlines()[0], metadata
 
 # The Desktop/TUI path owns the binding: the UI ID is not the model's session ID.
 sid = "stored-session-a"
@@ -210,7 +215,7 @@ async def gateway_probe():
             assert "result" in reply, reply
             return reply["result"]
 
-        created = await rpc("session.create", request_id="ask-inline", source="gui", toolsets=["file"], cwd=str(Path.cwd()))
+        created = await rpc("session.create", request_id="ask-inline", source="gui", toolsets=["file", "terminal"], cwd=str(Path.cwd()))
         sid = created["session_id"]
         live = authority.sessions[sid]
         completed = asyncio.Queue()
@@ -241,7 +246,22 @@ async def gateway_probe():
         await client.close()
 
 
-asyncio.run(gateway_probe())
+# Fail-fast sentinels on real dispatch/approval boundaries. No OS diagnostic is
+# allowed to reach either, even if the policy under test regresses.
+from unittest.mock import patch
+import model_tools
+import tools.terminal_tool as terminal_tool
+original_dispatch = model_tools.registry.dispatch
+
+def no_terminal(name, *args, **kwargs):
+    assert name != "terminal", "OS diagnostic reached the tool handler"
+    return original_dispatch(name, *args, **kwargs)
+
+with patch.object(model_tools.registry, "dispatch", side_effect=no_terminal) as dispatch, \
+     patch.object(terminal_tool, "_run_approval_guards", side_effect=AssertionError("diagnostic reached approval")) as approval:
+    asyncio.run(gateway_probe())
+    assert not any(call.args[0] == "terminal" for call in dispatch.call_args_list)
+    approval.assert_not_called()
 """
 
 
@@ -262,13 +282,11 @@ class ScriptedModel(BaseHTTPRequestHandler):
                 "content": None,
                 "tool_calls": [
                     {
-                        "id": "call_ask_test_write",
+                        "id": "call_ask_test_action",
                         "type": "function",
                         "function": {
-                            "name": "write_file",
-                            "arguments": json.dumps(
-                                {"path": self.server.target, "content": "do not write"}
-                            ),
+                            "name": self.server.tool_name,
+                            "arguments": json.dumps(self.server.tool_arguments),
                         },
                     }
                 ],
@@ -360,10 +378,27 @@ def test_installed_hermes_command_and_tool_dispatch(hermes_host):
     hermes_host(HOST_TEST)
 
 
-def test_installed_hermes_delivers_consented_inline_ask(hermes_host, tmp_path):
+@pytest.mark.parametrize("tool_name", ["write_file", "terminal"])
+def test_installed_hermes_delivers_consented_inline_ask(
+    hermes_host, tmp_path, tool_name
+):
     with ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel) as model:
         model.requests = []
-        model.target = str(tmp_path / "workspace" / "inline-no-write.txt")
+        model.tool_name = tool_name
+        model.tool_arguments = (
+            {"command": "systemctl status ask-fixture.service"}
+            if tool_name == "terminal"
+            else {
+                "path": str(tmp_path / "workspace" / "inline-no-write.txt"),
+                "content": "do not write",
+            }
+        )
+        question_text = (
+            "Why might this service fail to start?"
+            if tool_name == "terminal"
+            else QUESTION
+        )
+        inline_text = "[Ask Mode: read-only question]\n" + question_text
         url = f"http://127.0.0.1:{model.server_port}/v1"
         thread = Thread(target=model.serve_forever, daemon=True)
         thread.start()
@@ -389,8 +424,8 @@ def test_installed_hermes_delivers_consented_inline_ask(hermes_host, tmp_path):
                     "OPENAI_API_KEY": "loopback-only",
                     "OPENAI_BASE_URL": url,
                     "ASK_TEST_MODEL_PORT": str(model.server_port),
-                    "ASK_TEST_QUESTION": QUESTION,
-                    "ASK_TEST_INLINE_TEXT": INLINE_TEXT,
+                    "ASK_TEST_QUESTION": question_text,
+                    "ASK_TEST_INLINE_TEXT": inline_text,
                     "ASK_TEST_ANSWER": ANSWER,
                 },
             )
@@ -402,12 +437,22 @@ def test_installed_hermes_delivers_consented_inline_ask(hermes_host, tmp_path):
     first, second = [body for _, body in model.requests]
     [question] = [m["content"] for m in first["messages"] if m["role"] == "user"]
     # Hermes appends the pre_llm_call context to the actual user turn.
-    assert question.startswith(INLINE_TEXT + "\n\nAsk mode is active for this turn."), (
+    assert question.startswith(inline_text + "\n\nAsk mode is active for this turn."), (
         question
     )
-    assert "write_file" in {tool["function"]["name"] for tool in first["tools"]}
+    body = (
+        (ROOT / "skills" / "ask" / "SKILL.md")
+        .read_text(encoding="utf-8")
+        .split("---", 2)[2]
+        .strip()
+    )
+    assert question.count(body) == 1
+    assert "name: ask" not in question
+    assert "Read and search the current project first" not in question
+    assert "without executing commands or making changes" in question
+    assert tool_name in {tool["function"]["name"] for tool in first["tools"]}
     [tool_result] = [m for m in second["messages"] if m["role"] == "tool"]
-    assert tool_result["tool_call_id"] == "call_ask_test_write"
+    assert tool_result["tool_call_id"] == "call_ask_test_action"
     assert "Ask mode blocked" in json.loads(tool_result["content"])["error"], (
         tool_result
     )

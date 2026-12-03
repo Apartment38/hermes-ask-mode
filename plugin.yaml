@@ -1,6 +1,6 @@
 name: ask-mode
 version: "0.1.0"
-description: "Read-only codebase Q&A with /ask. Allows file reads, file search, and web lookup while denying other model tool calls by default."
+description: "Read-only Q&A and investigation with /ask for general, project, and OS/application questions. Allows file and web inspection while denying other model tool calls by default."
 kind: standalone
 requires_hermes: ">=0.23.5"
 provides_hooks:

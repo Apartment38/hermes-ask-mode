@@ -31,6 +31,10 @@ class Context:
         self.settings = {}
         self.injections = []
         self.inject = inject
+        self.skills = {}
+
+    def register_skill(self, name, path, **kwargs):
+        self.skills[name] = path
 
     def register_command(self, name, handler, *args, **kwargs):
         self.commands[name] = handler
@@ -252,3 +256,286 @@ def test_aliases_reject_arguments_without_changing_mode(context, name):
 def test_command_registration_does_not_offer_the_model_a_mode_toggle(context):
     # The fixture only implements slash registration; invoking register_tool would fail here.
     assert set(context.commands) == {"ask", "a", "am", "w", "wm"}
+
+
+def test_bundled_methodology_is_injected_once_on_every_protected_turn(context):
+    from pathlib import Path
+
+    expected_path = Path(__file__).resolve().parents[1] / "skills" / "ask" / "SKILL.md"
+    assert context.skills["ask"] == expected_path
+    body = expected_path.read_text(encoding="utf-8").split("---", 2)[2].strip()
+    hook = context.hooks["pre_llm_call"]
+    assert hook(session_id="a", turn_id="inactive") is None
+    context.commands["ask"]("on", session_id="a")
+    assert context.injections == []
+    for turn, question in [
+        ("general", "What is a systemd unit?"),
+        ("os", "Why might this service fail to start?"),
+        ("project", "Where are defaults merged?"),
+    ]:
+        text = hook(session_id="a", turn_id=turn, user_message=question)["context"]
+        assert text.startswith("Ask mode is active for this turn.")
+        assert text.count(body) == 1
+        assert "name: ask" not in text
+        assert "Read and search the current project first" not in text
+        assert "without executing commands or making changes" in text
+    assert "Guidance: loaded" in context.commands["ask"]("status", session_id="a")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing",
+        "empty",
+        "utf8",
+        "frontmatter",
+        "unclosed",
+        "no-header",
+        "empty-body",
+        "oversized",
+        "unreadable",
+    ],
+)
+def test_guidance_failures_fall_back_without_weakening_guards(
+    tmp_path, monkeypatch, caplog, failure
+):
+    from pathlib import Path
+
+    from ask_mode import plugin
+
+    target = tmp_path / "SKILL.md"
+    payloads = {
+        "empty": b"",
+        "utf8": b"\xff",
+        "frontmatter": b"---\nname: [private-secret\n---\nbody",
+        "unclosed": b"---\nname: ask\ndescription: private-secret\nbody",
+        "no-header": b"private-secret",
+        "empty-body": b"---\nname: ask\ndescription: Ask guidance\n---\n  ",
+        "oversized": b"x" * 8193,
+    }
+    if failure != "missing":
+        target.write_bytes(payloads.get(failure, b"unreadable-private-secret"))
+    monkeypatch.setattr(plugin, "_GUIDANCE_PATH", target)
+    if failure == "unreadable":
+        original = Path.open
+
+        def denied(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError("private-secret")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", denied)
+    ctx = Context()
+    make_mode(ctx).register()
+    ctx.commands["ask"]("on", session_id="a")
+    assert (
+        ctx.hooks["pre_llm_call"](session_id="a", turn_id="one")["context"]
+        == plugin._CONTEXT
+    )
+    assert "Guidance: degraded" in ctx.commands["ask"]("status", session_id="a")
+    for name in (
+        "terminal",
+        "write_file",
+        "delegate_task",
+        "tool_call",
+        "skill_view",
+        "unknown",
+    ):
+        assert (
+            ctx.hooks["pre_tool_call"](session_id="a", turn_id="one", tool_name=name)[
+                "action"
+            ]
+            == "block"
+        )
+    assert len(caplog.records) == 1
+    assert "guidance unavailable" in caplog.text
+    assert "private-secret" not in caplog.text
+    assert len(caplog.records[0].getMessage()) < 160
+
+
+@pytest.mark.parametrize("failure", ["missing-api", "os", "value", "runtime"])
+def test_optional_skill_registration_failure_keeps_guards_and_guidance(
+    monkeypatch, caplog, failure
+):
+    if failure == "missing-api":
+        monkeypatch.delattr(Context, "register_skill")
+    else:
+        error = {"os": OSError, "value": ValueError, "runtime": RuntimeError}[failure]
+
+        def failed(*args, **kwargs):
+            raise error("private-secret")
+
+        monkeypatch.setattr(Context, "register_skill", failed)
+    ctx = Context()
+    make_mode(ctx).register()
+    assert set(ctx.hooks) == {
+        "pre_llm_call",
+        "pre_tool_call",
+        "on_session_end",
+        "on_session_reset",
+    }
+    ctx.commands["ask"]("on", session_id="a")
+    assert (
+        "# Ask investigation guidance"
+        in ctx.hooks["pre_llm_call"](session_id="a", turn_id="one")["context"]
+    )
+    assert (
+        ctx.hooks["pre_tool_call"](tool_name="terminal", session_id="a")["action"]
+        == "block"
+    )
+    assert "Skill discovery: unavailable" in ctx.commands["ask"](
+        "status", session_id="a"
+    )
+    assert len(caplog.records) == 1
+    assert "private-secret" not in caplog.text
+
+
+def test_safety_hook_registration_failures_are_not_swallowed(monkeypatch):
+    ctx = Context()
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("safety hook failed")
+
+    monkeypatch.setattr(ctx, "register_hook", failed)
+    with pytest.raises(RuntimeError, match="safety hook failed"):
+        make_mode(ctx).register()
+
+
+def test_static_guidance_is_cwd_independent_cached_and_inert(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    from pathlib import Path
+
+    from ask_mode import plugin
+
+    # Project-local skills are not a fallback or override.
+    local = tmp_path / "skills" / "ask" / "SKILL.md"
+    local.parent.mkdir(parents=True)
+    local.write_text("project-local impostor", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    original = Path.open
+    reads = []
+
+    def counted(path, *args, **kwargs):
+        if path == plugin._GUIDANCE_PATH:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    ctx = Context()
+    make_mode(ctx).register()
+    ctx.commands["ask"]("on", session_id="a")
+    for turn in ("one", "two"):
+        text = ctx.hooks["pre_llm_call"](session_id="a", turn_id=turn)["context"]
+        assert "# Ask investigation guidance" in text
+        assert "project-local impostor" not in text
+    assert reads == [plugin._GUIDANCE_PATH]
+
+    # Text resembling inline-shell/template syntax remains literal. Execution
+    # entry points are fail-fast sentinels; no dangerous payload is executed.
+    inert = "$(ASK_TEST_SENTINEL) !`ASK_TEST_SENTINEL` {{ASK_TEST_SENTINEL}}"
+    target = tmp_path / "bundle.md"
+    target.write_text(
+        "---\nname: ask\ndescription: Ask guidance\n---\n" + inert, encoding="utf-8"
+    )
+    monkeypatch.setattr(plugin, "_GUIDANCE_PATH", target)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("execution attempted while loading static guidance")
+
+    monkeypatch.setattr(os, "system", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    ctx = Context()
+    make_mode(ctx).register()
+    target.write_text("changed after load", encoding="utf-8")
+    ctx.commands["ask"]("on", session_id="a")
+    text = ctx.hooks["pre_llm_call"](session_id="a", turn_id="one")["context"]
+    assert text == plugin._CONTEXT + "\n\n" + inert
+
+
+@pytest.mark.parametrize("extra_bytes", [0, 1])
+def test_guidance_size_boundary_is_bytes_and_reads_are_bounded(
+    tmp_path, monkeypatch, extra_bytes
+):
+    from pathlib import Path
+
+    from ask_mode import plugin
+
+    header = b"---\nname: ask\ndescription: Ask guidance\n---\n"
+    target = tmp_path / "bundle.md"
+    target.write_bytes(header + b"x" * (8192 - len(header) + extra_bytes))
+    monkeypatch.setattr(plugin, "_GUIDANCE_PATH", target)
+    original = Path.open
+    sizes = []
+
+    class BoundedReader:
+        def __enter__(self):
+            self.source = original(target, "rb")
+            return self
+
+        def read(self, size):
+            sizes.append(size)
+            return self.source.read(size)
+
+        def __exit__(self, *args):
+            self.source.close()
+
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: BoundedReader())
+    ctx = Context()
+    make_mode(ctx).register()
+    ctx.commands["ask"]("on", session_id="a")
+    text = ctx.hooks["pre_llm_call"](session_id="a", turn_id="one")["context"]
+    assert (text == plugin._CONTEXT) is bool(extra_bytes)
+    assert sizes == [8193]
+
+
+def test_methodology_survives_queue_toggle_and_compaction(context):
+    hook = context.hooks["pre_llm_call"]
+    command = context.commands["ask"]
+    command("Why is the service failing?", session_id="a", session_key="route")
+    queued = context.injections[0][0]
+    command("off", session_id="a")
+    first = hook(session_id="a", turn_id="queued", user_message=queued)["context"]
+    assert "# Ask investigation guidance" in first
+    assert (
+        hook(session_id="a", turn_id="queued", user_message="Fix it now")["context"]
+        == first
+    )
+    assert "mode is off" in command("status", session_id="a")
+    assert hook(session_id="a", turn_id="future") is None
+    ctx = Context()
+    make_mode(
+        ctx, session_anchor=lambda sid: "root" if sid == "rotated" else sid
+    ).register()
+    ctx.commands["ask"]("on", session_id="root")
+    assert (
+        ctx.hooks["pre_llm_call"](session_id="rotated", turn_id="continued")["context"]
+        == first
+    )
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is systemd?",
+        "Why is my app failing?",
+        "Where is config merged?",
+        "Fix it now",
+    ],
+)
+def test_question_subject_does_not_relax_tool_policy(context, question):
+    context.commands["ask"]("on", session_id="a")
+    context.hooks["pre_llm_call"](session_id="a", turn_id="one", user_message=question)
+    context.settings["extra_allowed_tools"] = [
+        "terminal",
+        "write_file",
+        "delegate_task",
+        "browser_exec",
+        "tool_call",
+        "skill_view",
+    ]
+    gate = context.hooks["pre_tool_call"]
+    for name in context.settings["extra_allowed_tools"] + ["unknown"]:
+        assert gate(tool_name=name, session_id="a", turn_id="one")["action"] == "block"
+    assert "mode is on" in context.commands["ask"]("status", session_id="a")
