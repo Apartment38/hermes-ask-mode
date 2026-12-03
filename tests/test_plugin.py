@@ -539,3 +539,110 @@ def test_question_subject_does_not_relax_tool_policy(context, question):
     for name in context.settings["extra_allowed_tools"] + ["unknown"]:
         assert gate(tool_name=name, session_id="a", turn_id="one")["action"] == "block"
     assert "mode is on" in context.commands["ask"]("status", session_id="a")
+
+
+def test_session_anchor_walks_chunks_and_preserves_missing_db(monkeypatch, tmp_path):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ask_mode.plugin import _session_anchor
+
+    calls = []
+    chunks = {"tip": ["middle", "tip"], "middle": ["root", "middle"], "root": ["root"]}
+    reader = SimpleNamespace(
+        lineage=SimpleNamespace(
+            resume_lineage_ids=lambda sid: (calls.append(sid), chunks[sid])[1]
+        )
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_constants",
+        SimpleNamespace(get_hermes_home=lambda: tmp_path),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "persistence_assembly",
+        SimpleNamespace(
+            open_persistence_reader=lambda *args, **kwargs: nullcontext(reader)
+        ),
+    )
+    assert _session_anchor("tip") == "tip"
+    assert calls == []
+    (tmp_path / "state.db").touch()
+    assert _session_anchor("tip") == "root"
+    assert calls == ["tip", "middle", "root"]
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        {"tip": []},
+        {"tip": None},
+        {"tip": ["", "tip"]},
+        {"tip": ["other"]},
+        {"tip": ["tip", "tip"]},
+        {"tip": ["middle", "tip"], "middle": ["tip", "middle"]},
+    ],
+)
+def test_session_anchor_rejects_invalid_lineage(monkeypatch, tmp_path, chunks):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ask_mode.plugin import _session_anchor
+
+    (tmp_path / "state.db").touch()
+    reader = SimpleNamespace(
+        lineage=SimpleNamespace(resume_lineage_ids=lambda sid: chunks[sid])
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_constants",
+        SimpleNamespace(get_hermes_home=lambda: tmp_path),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "persistence_assembly",
+        SimpleNamespace(
+            open_persistence_reader=lambda *args, **kwargs: nullcontext(reader)
+        ),
+    )
+    ctx = Context()
+    make_mode(ctx, session_anchor=_session_anchor).register()
+    assert "could not" in ctx.commands["ask"]("on", session_id="tip")
+    assert (
+        ctx.hooks["pre_tool_call"](tool_name="write_file", session_id="tip")["action"]
+        == "block"
+    )
+    assert (
+        ctx.hooks["pre_llm_call"](session_id="tip", turn_id="turn")["action"] == "block"
+    )
+
+
+def test_session_anchor_rejects_work_limit(monkeypatch, tmp_path):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ask_mode import plugin
+
+    (tmp_path / "state.db").touch()
+    monkeypatch.setattr(plugin, "_MAX_LINEAGE_CHUNKS", 2)
+    reader = SimpleNamespace(
+        lineage=SimpleNamespace(resume_lineage_ids=lambda sid: [str(int(sid) + 1), sid])
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_constants",
+        SimpleNamespace(get_hermes_home=lambda: tmp_path),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "persistence_assembly",
+        SimpleNamespace(
+            open_persistence_reader=lambda *args, **kwargs: nullcontext(reader)
+        ),
+    )
+    with pytest.raises(ValueError, match="work limit"):
+        plugin._session_anchor("0")

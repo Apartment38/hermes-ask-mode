@@ -456,3 +456,42 @@ def test_installed_hermes_delivers_consented_inline_ask(
     assert "Ask mode blocked" in json.loads(tool_result["content"])["error"], (
         tool_result
     )
+
+
+def test_installed_hermes_long_compression_lineage(hermes_host):
+    hermes_host(r"""
+from hermes_state import SessionDB
+from persistence.conversation.sessions import SessionLineageKind
+from hermes_cli.plugins import discover_plugins, get_plugin_command_handler, get_pre_tool_call_directive
+from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+from hermes_cli.lifecycle import invoke_hook
+from agent.subagent_lifecycle import bind_subagent_parent
+from types import SimpleNamespace
+
+discover_plugins()
+command = get_plugin_command_handler("ask")
+with SessionDB() as db:
+    db.create_session("segment-0", "cli")
+assert "mode is on" in invoke_plugin_command(command, "on", session_id="segment-0")
+with SessionDB() as db:
+    for n in range(1, 221):
+        db.end_session(f"segment-{n-1}", "compression")
+        db.create_session(f"segment-{n}", "cli", parent_session_id=f"segment-{n-1}")
+    db.create_session("branch", "cli", parent_session_id="segment-100", lineage_kind=SessionLineageKind.BRANCH)
+    db.create_session("reset-child", "cli", parent_session_id="segment-100", lineage_kind=SessionLineageKind.RESET)
+for n in (99, 100, 199, 200, 220):
+    sid = f"segment-{n}"
+    assert "mode is on" in invoke_plugin_command(command, "status", session_id=sid), sid
+    with bind_subagent_parent(SimpleNamespace(session_id=sid, api_mode="chat_completions")):
+        results = invoke_hook("pre_llm_call", session_id=sid, turn_id=f"turn-{n}")
+    assert any(isinstance(item, dict) and "context" in item for item in results), sid
+    assert get_pre_tool_call_directive("write_file", {}, session_id=sid)[0] == "block", sid
+for sid in ("branch", "reset-child"):
+    assert "mode is off" in invoke_plugin_command(command, "status", session_id=sid), sid
+assert "mode is off" in invoke_plugin_command(command, "off", session_id="segment-220")
+assert "mode is off" in invoke_plugin_command(command, "status", session_id="segment-0")
+assert "mode is on" in invoke_plugin_command(command, "on", session_id="segment-220")
+invoke_hook("on_session_reset", old_session_id="segment-220", new_session_id="new-session")
+assert "mode is off" in invoke_plugin_command(command, "status", session_id="segment-0")
+assert "mode is off" in invoke_plugin_command(command, "status", session_id="new-session")
+""")

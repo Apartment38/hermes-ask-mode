@@ -25,6 +25,7 @@ _STATE_BLOCK = "Ask could not verify session state. The action was blocked."
 _INLINE_PREFIX = "[Ask Mode: read-only question]\n"
 _GUIDANCE_PATH = Path(__file__).resolve().parents[1] / "skills" / "ask" / "SKILL.md"
 _MAX_GUIDANCE_BYTES = 8192
+_MAX_LINEAGE_CHUNKS = 1000
 # A deliberately small frontmatter format, not a general YAML parser. Metadata
 # must match the shipped two plain scalar lines; nothing is evaluated.
 _GUIDANCE_HEADER = re.compile(
@@ -93,8 +94,27 @@ def _session_anchor(session_id):
     if not target.exists():
         return session_id
     with open_persistence_reader(target, patience_s=0.2) as reader:
-        lineage = reader.lineage.resume_lineage_ids(session_id)
-        return lineage[0] if lineage else session_id
+        current = session_id
+        seen = set()
+        # Resume lineages are bounded windows, not necessarily complete ancestry.
+        # Requery each window's oldest segment until the host confirms a singleton;
+        # keep its verified compression boundaries rather than walking raw parents.
+        for _ in range(_MAX_LINEAGE_CHUNKS):
+            lineage = reader.lineage.resume_lineage_ids(current)
+            if (
+                not isinstance(lineage, (list, tuple))
+                or not lineage
+                or any(not isinstance(item, str) or not item for item in lineage)
+                or lineage[-1] != current
+                or len(set(lineage)) != len(lineage)
+                or any(item in seen for item in lineage[:-1])
+            ):
+                raise ValueError("Invalid session lineage")
+            if len(lineage) == 1:
+                return current
+            seen.update(lineage)
+            current = lineage[0]
+        raise ValueError("Session lineage exceeds work limit")
 
 
 class AskMode:
