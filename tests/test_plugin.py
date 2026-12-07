@@ -78,6 +78,112 @@ def test_inline_question_is_forwarded_to_the_calling_route_after_locking(context
     )
 
 
+def test_bare_ask_toggles_without_changing_explicit_on_semantics(context):
+    command = context.commands["ask"]
+    assert "Ask mode is on" in command("", session_id="a")
+    assert "Ask mode is off" in command("", session_id="a")
+    assert "Ask mode is on" in command("on", session_id="a")
+    assert "Ask mode is on" in command("on", session_id="a")
+    assert "Ask mode is off" in command("", session_id="a")
+    assert context.injections == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Walk me through this repository",
+        "Could you explain how authentication works?",
+        "Please explain why this fails",
+        "Explain when to use a mutex",
+        "Help me understand the trade-offs",
+        "Can you describe how the cache works?",
+        "Give me an overview of this module",
+        "How does this work?",
+        "What is a systemd unit?",
+        "Why does the cache expire?",
+        "Explain this function",
+    ],
+)
+def test_informational_prompts_enable_persistent_ask(context, question):
+    result = context.hooks["pre_llm_call"](
+        session_id="a", turn_id="info", user_message=question
+    )
+    assert result and "Ask mode is active" in result["context"]
+    assert "mode is on" in context.commands["ask"]("status", session_id="a")
+    assert (
+        context.hooks["pre_tool_call"](
+            session_id="a", turn_id="info", tool_name="write_file"
+        )["action"]
+        == "block"
+    )
+    context.hooks["on_session_end"](turn_id="info")
+    assert context.hooks["pre_llm_call"](
+        session_id="a", turn_id="followup", user_message="And the other one?"
+    )["context"]
+
+
+def test_desktop_first_question_enables_ask_without_an_existing_session_command(
+    context,
+):
+    first = "[Ask Mode: start read-only session]\nHow does this work?"
+    assert context.hooks["pre_llm_call"](
+        session_id="new", turn_id="first", user_message=first
+    )["context"]
+    assert "mode is on" in context.commands["ask"]("status", session_id="new")
+    context.hooks["on_session_end"](turn_id="first")
+    assert context.hooks["pre_llm_call"](
+        session_id="new", turn_id="followup", user_message="And this one?"
+    )["context"]
+    context.commands["ask"]("off", session_id="new")
+    assert context.hooks["pre_llm_call"](
+        session_id="new", turn_id="queued", user_message=first
+    )["context"]
+    assert "mode is off" in context.commands["ask"]("status", session_id="new")
+
+
+def test_automatic_detection_is_optional_and_ignores_old_context(context):
+    hook = context.hooks["pre_llm_call"]
+    assert (
+        hook(
+            session_id="a",
+            turn_id="action",
+            user_message="Fix the bug",
+            conversation_history=[
+                {"role": "user", "content": "explain how this works"}
+            ],
+        )
+        is None
+    )
+    context.settings["auto_detect"] = False
+    assert (
+        hook(session_id="a", turn_id="disabled", user_message="explain how this works")
+        is None
+    )
+
+
+def test_automatic_detection_reads_text_parts_of_an_attached_question(context):
+    result = context.hooks["pre_llm_call"](
+        session_id="a",
+        turn_id="attached",
+        user_message=[
+            {"type": "image_url", "image_url": {"url": "not-fetched"}},
+            {"type": "text", "text": "Walk me through this diagram"},
+        ],
+    )
+    assert result and "context" in result
+
+
+def test_queued_explanation_does_not_reenable_future_turns_after_explicit_off(context):
+    command = context.commands["ask"]
+    command("Explain how this works", session_id="a", session_key="route")
+    queued = context.injections[0][0]
+    command("off", session_id="a")
+    assert "context" in context.hooks["pre_llm_call"](
+        session_id="a", turn_id="queued", user_message=queued
+    )
+    assert "mode is off" in command("status", session_id="a")
+
+
 def test_inline_submission_fallback_keeps_mode_active(context):
     context.inject = False
     reply = context.commands["ask"](
@@ -539,6 +645,34 @@ def test_question_subject_does_not_relax_tool_policy(context, question):
     for name in context.settings["extra_allowed_tools"] + ["unknown"]:
         assert gate(tool_name=name, session_id="a", turn_id="one")["action"] == "block"
     assert "mode is on" in context.commands["ask"]("status", session_id="a")
+
+
+def test_long_context_checks_reuse_verified_ancestry_but_read_live_mode_state():
+    calls = []
+    ctx = Context()
+    mode = make_mode(ctx, session_anchor=lambda sid: (calls.append(sid), "root")[1])
+    mode.register()
+    ctx.commands["ask"]("on", session_id="tip")
+    for n in range(200):
+        assert ctx.hooks["pre_llm_call"](session_id="tip", turn_id=f"long-{n}")[
+            "context"
+        ]
+        assert (
+            ctx.hooks["pre_tool_call"](
+                session_id="tip", turn_id=f"long-{n}", tool_name="terminal"
+            )["action"]
+            == "block"
+        )
+        ctx.hooks["on_session_end"](turn_id=f"long-{n}")
+    assert calls == ["tip"]
+    # A second instance (another client) may change mode. Cache ancestry, never permissions.
+    other = make_mode(ctx, session_anchor=lambda sid: "root")
+    other.command("off", session_id="tip")
+    assert mode.pre_llm_call(session_id="tip", turn_id="later") is None
+    assert (
+        mode.pre_tool_call(session_id="tip", turn_id="later", tool_name="terminal")
+        is None
+    )
 
 
 def test_session_anchor_walks_chunks_and_preserves_missing_db(monkeypatch, tmp_path):

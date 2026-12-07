@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections import OrderedDict
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -23,6 +24,15 @@ _STATE_BLOCK = "Ask could not verify session state. The action was blocked."
 # Queued turns can start after `/ask off` or a gateway restart. This text only
 # tightens permissions for its own turn; it never enables Ask for later turns.
 _INLINE_PREFIX = "[Ask Mode: read-only question]\n"
+_START_PREFIX = "[Ask Mode: start read-only session]\n"
+_INFORMATION_REQUEST = re.compile(
+    r"\b(?:walk\s+me\s+through|explain\s+(?:how|why|when|what|where|whether|this|that|the)"
+    r"|help\s+me\s+understand|describe\s+(?:how|why|when)"
+    r"|give\s+me\s+an?\s+overview)\b"
+    r"|^\s*(?:what\s+(?:is|are)|how\s+(?:does|do|is|are|can|should)"
+    r"|why\s+(?:does|do|is|are|would|should)|when\s+(?:should|would|do|does|is|are))\b",
+    re.IGNORECASE,
+)
 _GUIDANCE_PATH = Path(__file__).resolve().parents[1] / "skills" / "ask" / "SKILL.md"
 _MAX_GUIDANCE_BYTES = 8192
 _MAX_LINEAGE_CHUNKS = 1000
@@ -125,6 +135,7 @@ class AskMode:
         self._runtime_mode = runtime_mode
         self._session_anchor = session_anchor
         self._lock = RLock()
+        self._lineage_keys = OrderedDict()
         # Host turn IDs are unique across sessions and stable even when compaction changes the ID.
         # A slash command can change the next turn's mode, not this turn's restriction.
         self._protected_turns = set()
@@ -167,8 +178,19 @@ class AskMode:
         return self.command(verb, session_id=session_id)
 
     def _key(self, session_id):
-        anchor = self._session_anchor(session_id)
-        return "ask:" + sha256(anchor.encode("utf-8")).hexdigest()
+        with self._lock:
+            if session_id in self._lineage_keys:
+                self._lineage_keys.move_to_end(session_id)
+                return self._lineage_keys[session_id]
+            anchor = self._session_anchor(session_id)
+            key = "ask:" + sha256(anchor.encode("utf-8")).hexdigest()
+            # Only cache verified ancestry. A singleton can be a not-yet-persisted
+            # session; its actual parent may not be visible until admission.
+            if anchor != session_id:
+                self._lineage_keys[session_id] = key
+                if len(self._lineage_keys) > 256:
+                    self._lineage_keys.popitem(last=False)
+            return key
 
     def _enabled(self, key):
         value = self.ctx.state.get(key, False)
@@ -192,6 +214,8 @@ class AskMode:
                 if verb == "status":
                     status = "on" if self._enabled(key) else "off"
                 else:
+                    if not text:
+                        verb = "off" if self._enabled(key) else "on"
                     self.ctx.state.set(key, verb != "off")
         except Exception as exc:  # noqa: BLE001 - host failure must not submit unprotected input.
             _LOG.debug("Ask mode command state unavailable (%s)", type(exc).__name__)
@@ -209,7 +233,7 @@ class AskMode:
             )
             return (
                 f"Ask mode is {status}. Policy allows: {tools}. Guidance: {guidance}. "
-                f"Skill discovery: {discovery}."
+                f"Skill discovery: {discovery}. Desktop protocol: 1."
             )
         if verb == "off":
             return "Ask mode is off for new turns. Running and queued Ask questions stay read-only."
@@ -231,13 +255,35 @@ class AskMode:
         )
 
     def pre_llm_call(self, *, session_id="", turn_id="", user_message=None, **kwargs):
+        if isinstance(user_message, list):
+            user_message = "\n".join(
+                part["text"]
+                for part in user_message
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            )
+        start = isinstance(user_message, str) and user_message.startswith(_START_PREFIX)
         inline = isinstance(user_message, str) and user_message.startswith(
-            _INLINE_PREFIX
+            (_INLINE_PREFIX, _START_PREFIX)
         )
         if not session_id:
             return _block(_STATE_BLOCK) if inline else None
         try:
             with self._lock:
+                if start:
+                    key = self._key(session_id)
+                    # A first Desktop send has no session ID at compose time.
+                    # Never overwrite an explicit off set before a queued send ran.
+                    if self.ctx.state.get(key, None) is None:
+                        self.ctx.state.set(key, True)
+                if (
+                    not inline
+                    and isinstance(user_message, str)
+                    and self.ctx.get_config("auto_detect", True) is True
+                    and _INFORMATION_REQUEST.search(user_message)
+                ):
+                    self.ctx.state.set(self._key(session_id), True)
                 if (
                     not inline
                     and turn_id not in self._protected_turns

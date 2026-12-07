@@ -226,10 +226,19 @@ async def gateway_probe():
                 loop.call_soon_threadsafe(completed.put_nowait, event["payload"])
 
         live.event_stream.observers.add(observe)
-        scheduled = await rpc("slash.exec", session_id=sid, command="/ask " + os.environ["ASK_TEST_QUESTION"])
-        assert scheduled["output"] == (
-            "Ask mode is on for this session. Hermes accepted the question for scheduling."
-        ), scheduled
+        kind = os.environ.get("ASK_TEST_SUBMISSION", "injection")
+        if kind == "injection":
+            scheduled = await rpc("slash.exec", session_id=sid, command="/ask " + os.environ["ASK_TEST_QUESTION"])
+            assert scheduled["output"] == (
+                "Ask mode is on for this session. Hermes accepted the question for scheduling."
+            ), scheduled
+        else:
+            if kind == "desktop-existing":
+                await rpc("slash.exec", session_id=sid, command="ask on")
+            loaded = await rpc("plugins.list")
+            assert any(p["name"] == "ask-mode" and p["enabled"] and p["version"] == "0.2.0" for p in loaded["plugins"]), loaded
+            scheduled = await rpc("prompt.submit", session_id=sid, submission_id="ask-fixture-send", text=os.environ["ASK_TEST_INLINE_TEXT"])
+            assert scheduled["status"] in {"started", "queued"}, scheduled
 
         terminal = await asyncio.wait_for(completed.get(), timeout=15)
         assert terminal["status"] == "complete" and terminal["outcome"] == "completed", terminal
@@ -249,15 +258,15 @@ async def gateway_probe():
 # Fail-fast sentinels on real dispatch/approval boundaries. No OS diagnostic is
 # allowed to reach either, even if the policy under test regresses.
 from unittest.mock import patch
-import model_tools
+from tools.registry import registry
 import tools.terminal_tool as terminal_tool
-original_dispatch = model_tools.registry.dispatch
+original_dispatch = registry.dispatch
 
 def no_terminal(name, *args, **kwargs):
     assert name != "terminal", "OS diagnostic reached the tool handler"
     return original_dispatch(name, *args, **kwargs)
 
-with patch.object(model_tools.registry, "dispatch", side_effect=no_terminal) as dispatch, \
+with patch.object(registry, "dispatch", side_effect=no_terminal) as dispatch, \
      patch.object(terminal_tool, "_run_approval_guards", side_effect=AssertionError("diagnostic reached approval")) as approval:
     asyncio.run(gateway_probe())
     assert not any(call.args[0] == "terminal" for call in dispatch.call_args_list)
@@ -379,8 +388,11 @@ def test_installed_hermes_command_and_tool_dispatch(hermes_host):
 
 
 @pytest.mark.parametrize("tool_name", ["write_file", "terminal"])
-def test_installed_hermes_delivers_consented_inline_ask(
-    hermes_host, tmp_path, tool_name
+@pytest.mark.parametrize(
+    "submission", ["injection", "desktop-existing", "desktop-first", "automatic"]
+)
+def test_installed_hermes_delivers_protected_questions(
+    hermes_host, tmp_path, tool_name, submission
 ):
     with ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel) as model:
         model.requests = []
@@ -398,7 +410,16 @@ def test_installed_hermes_delivers_consented_inline_ask(
             if tool_name == "terminal"
             else QUESTION
         )
-        inline_text = "[Ask Mode: read-only question]\n" + question_text
+        if submission == "automatic":
+            question_text = "Explain why this fails without changing it"
+            inline_text = question_text
+        else:
+            prefix = (
+                "[Ask Mode: start read-only session]\n"
+                if submission == "desktop-first"
+                else "[Ask Mode: read-only question]\n"
+            )
+            inline_text = prefix + question_text
         url = f"http://127.0.0.1:{model.server_port}/v1"
         thread = Thread(target=model.serve_forever, daemon=True)
         thread.start()
@@ -409,7 +430,11 @@ def test_installed_hermes_delivers_consented_inline_ask(
                     "plugins": {
                         "enabled": ["ask-mode"],
                         "isolation": "in_process",
-                        "entries": {"ask-mode": {"allow_gateway_injection": True}},
+                        "entries": {
+                            "ask-mode": {
+                                "allow_gateway_injection": submission == "injection"
+                            }
+                        },
                     },
                     "model": {
                         "provider": "custom",
@@ -424,6 +449,7 @@ def test_installed_hermes_delivers_consented_inline_ask(
                     "OPENAI_API_KEY": "loopback-only",
                     "OPENAI_BASE_URL": url,
                     "ASK_TEST_MODEL_PORT": str(model.server_port),
+                    "ASK_TEST_SUBMISSION": submission,
                     "ASK_TEST_QUESTION": question_text,
                     "ASK_TEST_INLINE_TEXT": inline_text,
                     "ASK_TEST_ANSWER": ANSWER,

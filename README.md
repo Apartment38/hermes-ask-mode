@@ -1,6 +1,6 @@
 # Hermes Ask Mode
 
-Answer general questions, investigate projects, and troubleshoot host OS/application problems without giving the agent permission to edit files, run shell commands, or delegate work through Hermes. Ask Mode requires Hermes Agent 0.23.5 or newer. It does not change your model or disable tools globally. See [supported turns](#supported-turns) before enabling it.
+Answer general questions, investigate projects, and troubleshoot host OS/application problems without giving the agent permission to edit files, run shell commands, or delegate work through Hermes. Ask Mode requires Hermes Agent 0.23.6 or newer; the Desktop half targets the current public SDK (see [compatibility verification](docs/verification.md)). It does not change your model or disable tools globally. See [supported turns](#supported-turns) before enabling it.
 
 ## Install from this checkout
 
@@ -22,7 +22,8 @@ Use a fresh session after enabling, or restart the owning Hermes process if the 
 | `/ask Where are config defaults merged?` | Turn on Ask and submit a question. |
 | `/ask What is a systemd unit?` | Ask a general question without a project. |
 | `/ask Why might this service fail to start?` | Investigate available evidence without running diagnostics or repairs. |
-| `/ask on` | Turn on Ask without sending a question. Bare `/ask` does the same. |
+| `/ask` | Toggle Ask on or off without sending a question. |
+| `/ask on` | Turn on Ask without sending a question (idempotent). |
 | `/ask status` | Show whether Ask is on and what the policy permits. |
 | `/ask off` | Return new turns to the session's usual permissions. Already-running Ask turns and queued `/ask <question>` requests stay read-only. |
 
@@ -30,11 +31,23 @@ Use `/a` (ask) or `/am` (ask mode) in place of `/ask on`. Use `/w` (write) or `/
 
 Follow-up messages stay in Ask mode. A new session starts with Ask off. Ask adapts its investigation to the question: direct explanations for general questions, narrow source traces for projects, and relevant accessible configuration/logs and official documentation for troubleshooting. It asks the model to cite local evidence as `path:line` and link public sources when used; it does not require unrelated file inspection or citations for simple explanations. Ask can discuss proposed changes and verification steps, but has no implementation-plan generation or approval workflow. If you use Plan Mode in the same session, both plugins' restrictions apply; turn off Ask before implementing.
 
-Desktop, TUI, and messaging hosts may require consent to submit the text following `/ask`. If Hermes cannot accept the submission, Ask stays on and tells you to send the question as your next message. Acceptance means Hermes scheduled the submission, not that it delivered it. If you get no reply and the session is idle, send the question as a regular message. To grant consent where required:
+With the Desktop half enabled, `/ask <question>` is transformed by the public composer middleware and submitted by your original Send, including attachments. It does not use gateway injection or require injection consent. The matching agent half must be enabled; if it cannot be verified, the draft is retained instead of submitted unprotected.
+
+Other hosts (or Desktop with its UI half disabled) may require consent to submit the text following `/ask`. If Hermes cannot accept the submission, Ask stays on and tells you to send the question as your next message. Acceptance means Hermes scheduled the submission, not that it delivered it. If you get no reply and the session is idle, send the question as a regular message. To grant consent where required:
 
 ```sh
 hermes config set plugins.entries.ask-mode.allow_gateway_injection true
 ```
+
+## Desktop toggle and automatic activation
+
+The package ships `desktop/plugin.js`, with no build step or runtime npm dependencies. Enable both its **Agent** and **Desktop** halves in the plugin settings. The chip sits immediately after the file/link attachment button using `COMPOSER_AREAS.leading`: **Ask** has a circled question mark; **Write** has a circled pen. It toggles the SDK's **focused chat**, not every session. Its state is read back from the backend; connection or compatibility failures show an unavailable state rather than pretending Ask is off. On a fresh draft, selecting Ask protects the first message and enables Ask when the session is admitted. Fresh-draft selection is window-local, not saved permanently.
+
+The backend automatically enables persistent Ask for explanatory prompts including “walk me through”, “explain how/why/when”, “help me understand”, “describe how”, and “give me an overview”; opening questions such as “How does …”, “What is …”, and “Why does …” are also recognised. Matching is case-insensitive and examines only the current user message (including text parts beside attachments), never conversation history, tool results, or a model's compression summary. It is a deterministic English-language heuristic, not an intent-classification model. A mixed request containing a matching phrase stays read-only; disable auto-detection if you prefer exclusively manual control.
+
+Turn it off in the plugin settings with `auto_detect: false`. Exiting Ask does not disable detection: a later matching prompt turns Ask back on. Queued inline Ask questions remain protected after `/ask off` without re-enabling subsequent turns.
+
+The Desktop half uses only SDK imports, composer slots/middleware, registry-qualified RPC and React Query; it never queries or replaces core UI markup. Status refreshes every two seconds and follows the focused chat and its connection-qualified owner.
 
 ## Automatic investigation guidance
 
@@ -59,6 +72,7 @@ plugins:
   entries:
     ask-mode:
       settings:
+        auto_detect: true         # explanatory prompts enable persistent Ask
         allow_files: true         # read_file, search_files
         allow_web: true           # web_search, web_extract
         extra_allowed_tools: []   # advanced, exact names only
@@ -80,7 +94,7 @@ Ask tries to refuse turns whose runtime it cannot verify. That check runs in Her
 
 ## Data access and network use
 
-- Ask opens the active profile's `state.db` read-only to look up the session's compaction lineage. It stores an on/off flag in profile-scoped plugin state, keyed by a hash of the session's lineage root. It does not store question text in plugin state.
+- Ask opens the active profile's `state.db` read-only to look up the session's compaction lineage. It stores an on/off flag in profile-scoped plugin state, keyed by a hash of the session's lineage root. Verified non-singleton ancestry has a bounded in-memory cache to avoid walking long compaction chains on every hook; permission state itself is never cached. It does not store question text in plugin state.
 - Inline `/ask` submits the question text to the current session through Hermes. Hermes can include the question and tool results in its normal transcript and model requests. If allowed, Hermes' existing web tools can send queries and URLs to the configured web backend.
 - The plugin does not make its own network calls, collect telemetry, read credentials, run shell commands, or start background processes.
 
@@ -88,6 +102,7 @@ Ask tries to refuse turns whose runtime it cannot verify. That check runs in Her
 
 ```sh
 python3 -m pytest -q
+node --experimental-vm-modules --test tests/test_desktop.mjs
 hermes plugins validate . --install-deps
 hermes plugins doctor --ci .
 ```
@@ -100,7 +115,7 @@ HERMES_TEST_PYTHON=/path/to/hermes-runtime/bin/python \
   python3 -m pytest -q
 ```
 
-The integration tests use isolated `HERMES_HOME` directories. They exercise Desktop/TUI command routing, bundled skill resolution, and Hermes tool dispatch without opening the GUI or contacting an external model/web provider. A loopback scripted model verifies the actual model-bound guidance and requests both a prohibited write and an OS diagnostic. Dispatch/approval sentinels assert the diagnostic never reaches its handler or approval guard. These deterministic tests do not establish that a live model follows every prose instruction. The host API compatibility floor remains Hermes 0.23.5.
+The integration tests use isolated `HERMES_HOME` directories. They exercise Desktop/TUI command routing, bundled skill resolution, and Hermes tool dispatch without opening the GUI or contacting an external model/web provider. A loopback scripted model verifies the actual model-bound guidance and requests both a prohibited write and an OS diagnostic. Dispatch/approval sentinels assert the diagnostic never reaches its handler or approval guard. These deterministic tests do not establish that a live model follows every prose instruction. The backend floor is Hermes 0.23.6. The Desktop half requires the current focused-owner and composer SDK; see [verification and remaining live acceptance](docs/verification.md).
 
 ## Design references
 
