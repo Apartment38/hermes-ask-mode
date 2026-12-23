@@ -780,3 +780,126 @@ def test_session_anchor_rejects_work_limit(monkeypatch, tmp_path):
     )
     with pytest.raises(ValueError, match="work limit"):
         plugin._session_anchor("0")
+
+
+@pytest.mark.parametrize(
+    "mode", ["codex_app_server", "bedrock_converse", "unknown", None]
+)
+def test_auto_detect_skips_unsupported_runtimes_without_persisting_ask(mode):
+    ctx = Context()
+    make_mode(ctx, runtime_mode=lambda session_id: mode).register()
+    assert (
+        ctx.hooks["pre_llm_call"](
+            session_id="a",
+            turn_id="auto-1",
+            user_message="What is a systemd unit?",
+        )
+        is None
+    )
+    assert "mode is off" in ctx.commands["ask"]("status", session_id="a")
+    assert (
+        ctx.hooks["pre_tool_call"](
+            tool_name="write_file", session_id="a", turn_id="auto-1"
+        )
+        is None
+    )
+    assert (
+        ctx.hooks["pre_llm_call"](
+            session_id="a", turn_id="next", user_message="Fix the bug"
+        )
+        is None
+    )
+    # Explicit opt-in still fails closed on unsupported runtimes.
+    ctx.commands["ask"]("on", session_id="a")
+    blocked = ctx.hooks["pre_llm_call"](
+        session_id="a", turn_id="explicit", user_message="What is a systemd unit?"
+    )
+    assert blocked["action"] == "block"
+
+
+def test_mid_turn_off_is_not_reverted_by_repeat_pre_llm_call(context):
+    hook = context.hooks["pre_llm_call"]
+    command = context.commands["ask"]
+    first = hook(
+        session_id="a", turn_id="auto-turn", user_message="Explain how this works"
+    )
+    assert first and "context" in first
+    command("off", session_id="a")
+    second = hook(
+        session_id="a", turn_id="auto-turn", user_message="Explain how this works"
+    )
+    assert second == first
+    assert "mode is off" in command("status", session_id="a")
+    context.hooks["on_session_end"](turn_id="auto-turn")
+    assert hook(session_id="a", turn_id="next", user_message="Fix the bug") is None
+
+
+def test_multimodal_start_prefix_is_detected_after_preceding_text_part(context):
+    result = context.hooks["pre_llm_call"](
+        session_id="new",
+        turn_id="multi",
+        user_message=[
+            {"type": "text", "text": "Attached file: notes.txt"},
+            {
+                "type": "text",
+                "text": "[Ask Mode: start read-only session]\nSummarize notes.txt",
+            },
+        ],
+    )
+    assert result and "context" in result
+    assert "mode is on" in context.commands["ask"]("status", session_id="new")
+
+
+def test_command_registration_sets_busy_policy_with_fallback_and_accepts_extra_kwargs():
+    recorded = {}
+
+    class ModernContext(Context):
+        def register_command(self, name, handler, *args, **kwargs):
+            recorded[name] = kwargs
+            super().register_command(name, handler, *args, **kwargs)
+
+    modern = ModernContext()
+    make_mode(modern).register()
+    for name in ("ask", "a", "am", "w", "wm"):
+        assert recorded[name]["busy_policy"] == "dispatch"
+    assert "Ask mode is on" in modern.commands["a"](
+        "", session_id="a", session_key="route", extra_arg="ignored"
+    )
+    assert "Ask mode is on" in modern.commands["ask"](
+        "status", session_id="a", session_key="route", extra_arg="ignored"
+    )
+
+    class LegacyContext(Context):
+        def register_command(
+            self, name, handler, description="", args_hint="", argument_mode=None
+        ):
+            self.commands[name] = handler
+
+    legacy = LegacyContext()
+    make_mode(legacy).register()
+    assert set(legacy.commands) == {"ask", "a", "am", "w", "wm"}
+
+
+def test_on_session_reset_handles_storage_errors_without_leaking_details(caplog):
+    ctx = Context()
+    make_mode(ctx).register()
+
+    def broken(*args, **kwargs):
+        raise OSError("private-secret")
+
+    ctx.state.get = broken
+    ctx.hooks["on_session_reset"](old_session_id="a", new_session_id="b")
+    assert "private-secret" not in caplog.text
+
+
+def test_protected_turns_is_bounded(monkeypatch):
+    from ask_mode import plugin
+
+    monkeypatch.setattr(plugin, "_MAX_PROTECTED_TURNS", 3)
+    ctx = Context()
+    mode = make_mode(ctx)
+    mode.register()
+    ctx.commands["ask"]("on", session_id="a")
+    for idx in range(5):
+        ctx.hooks["pre_llm_call"](session_id="a", turn_id=f"turn-{idx}")
+    assert list(mode._protected_turns) == ["turn-2", "turn-3", "turn-4"]

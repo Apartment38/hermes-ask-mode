@@ -6,10 +6,18 @@ import vm from 'node:vm';
 
 const PREFIX = '[Ask Mode: read-only question]\n';
 
-async function fixture({ sid = 'session-a', enabled = false, backendEnabled = true, backendVersion = '0.2.0' } = {}) {
+async function fixture({
+  sid = 'session-a',
+  enabled = false,
+  backendEnabled = true,
+  backendVersion = '0.2.0',
+  queryError = false,
+  sdkOverrides = {},
+} = {}) {
   const contributions = [];
   const calls = [];
   const notices = [];
+  const queryOps = [];
   const cache = new Map();
   const atom = initial => ({ value: initial, get() { return this.value; }, set(v) { this.value = v; } });
   const owner = { connectionId: 'local', profile: 'default' };
@@ -32,14 +40,24 @@ async function fixture({ sid = 'session-a', enabled = false, backendEnabled = tr
     notify: value => notices.push(value),
   };
   const queryClient = {
-    setQueryData: (key, value) => cache.set(JSON.stringify(key), value),
-    invalidateQueries: async () => {},
+    cancelQueries: async options => { queryOps.push({ op: 'cancel', key: options.queryKey }); },
+    setQueryData: (key, value) => {
+      queryOps.push({ op: 'set', key, value });
+      cache.set(JSON.stringify(key), value);
+    },
+    invalidateQueries: async () => { queryOps.push({ op: 'invalidate' }); },
   };
   const sdk = {
     host, atom, useValue: a => a.get(), queryClient,
-    useQuery: options => ({ data: cache.has(JSON.stringify(options.queryKey)) ? cache.get(JSON.stringify(options.queryKey)) : (sid ? mode : undefined), isFetching: false, refetch: async () => ({ data: await options.queryFn() }) }),
+    useQuery: options => ({
+      data: cache.has(JSON.stringify(options.queryKey)) ? cache.get(JSON.stringify(options.queryKey)) : (sid ? mode : undefined),
+      isError: queryError,
+      isFetching: false,
+      refetch: async () => ({ data: await options.queryFn() }),
+    }),
     Button: 'button',
     COMPOSER_AREAS: { leading: 'composer.leading', middleware: 'composer.middleware' },
+    ...sdkOverrides,
   };
   const context = vm.createContext({ console });
   const synthetic = (name, exports) => new vm.SyntheticModule(Object.keys(exports), function () {
@@ -50,13 +68,13 @@ async function fixture({ sid = 'session-a', enabled = false, backendEnabled = tr
   await plugin.link(name => {
     if (name === '@hermes/plugin-sdk') return synthetic(name, sdk);
     if (name === 'react/jsx-runtime') return synthetic(name, { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) });
-    if (name === 'react') return synthetic(name, { useState: initial => [initial, () => {}], useEffect: effect => effect() });
+    if (name === 'react') return synthetic(name, { useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}], useEffect: effect => effect() });
     throw new Error(`Unsupported import: ${name}`);
   });
   await plugin.evaluate();
   plugin.namespace.default.register({ register: c => contributions.push(c) });
   return {
-    calls, notices, state, cache, queryClient, contributions, host,
+    calls, notices, queryOps, state, cache, queryClient, contributions, host,
     get mode() { return mode; },
     middleware: contributions.find(c => c.area === 'composer.middleware')?.data.handler,
     render: () => {
@@ -105,8 +123,47 @@ test('an ambiguous owner is refused instead of choosing an arbitrary gateway', a
 test('loading stored chats are not misidentified as fresh drafts', async () => {
   const f = await fixture({ sid: null });
   f.state.focusedStoredSessionId.set('stored-but-not-connected');
-  assert.equal(f.render().props.disabled, true);
+  const button = f.render();
+  assert.equal(button.props.disabled, true);
+  assert.equal(button.props.children.props['data-ask-icon'], 'circle-unavailable');
   assert.equal(await f.middleware({ text: '/ask how does this work' }), null);
+});
+
+test('disconnected or errored chats render a distinct unavailable icon', async () => {
+  const f = await fixture({ enabled: true, queryError: true });
+  const button = f.render();
+  assert.equal(button.props.disabled, true);
+  assert.equal(button.props['aria-pressed'], false);
+  assert.equal(button.props.children.props['data-ask-icon'], 'circle-unavailable');
+});
+
+test('first-chat questions accept newer compatible backend versions and reject older or prerelease ones', async () => {
+  for (const version of ['0.2.0', '0.2.1', '0.3.0', '1.0.0']) {
+    const f = await fixture({ sid: null, backendVersion: version });
+    const result = await f.middleware({ text: '/ask how does this work' });
+    assert.equal(result?.text, '[Ask Mode: start read-only session]\nhow does this work');
+  }
+  for (const version of ['0.1.0', '0.2.0-rc.1', 'invalid', '']) {
+    const f = await fixture({ sid: null, backendVersion: version });
+    assert.equal(await f.middleware({ text: '/ask how does this work' }), null);
+    assert.equal(f.notices.length, 1);
+  }
+});
+
+test('toggle and inline submission cancel in-flight status polls before updating query cache', async () => {
+  const f = await fixture();
+  await f.render().props.onClick();
+  assert.deepEqual(f.queryOps.map(entry => entry.op), ['cancel', 'set']);
+  f.queryOps.length = 0;
+  await f.middleware({ text: '/ask how does this work' });
+  assert.deepEqual(f.queryOps.map(entry => entry.op), ['cancel', 'set']);
+});
+
+test('missing Desktop SDK surfaces warn and skip registration instead of crashing', async () => {
+  const f = await fixture({ sdkOverrides: { COMPOSER_AREAS: {} } });
+  assert.equal(f.contributions.length, 0);
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.notices[0].kind, 'warning');
 });
 
 test('fresh-draft selection is cleared after its session is created', async () => {

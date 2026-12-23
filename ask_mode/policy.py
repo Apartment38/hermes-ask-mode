@@ -19,7 +19,7 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # Sources: Hermes' Built-in Tools Reference, toolsets.py, and the dispatch aliases
 # in model_tools.py. Include stable legacy names and known plugin entry points
 # with side effects, not guesses about what dynamic tools do from their prefixes.
-# https://hermes-agent.nousresearch.com/docs/reference/tools-reference
+# https://hermesagent.com/docs/reference/tools-reference
 _NEVER_ALLOW = frozenset(
     {
         # Execution, process control, and delegation.

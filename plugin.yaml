@@ -1,6 +1,8 @@
 name: ask-mode
 version: "0.2.0"
 description: "Read-only Q&A and investigation with /ask for general, project, and OS/application questions. Allows file and web inspection while denying other model tool calls by default."
+author: Apartment38
+license: MIT
 kind: standalone
 requires_hermes: ">=0.23.6"
 provides_hooks:

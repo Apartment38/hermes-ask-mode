@@ -40,17 +40,16 @@ Validation must report a safe security scan, no core overrides and an SDK-only D
 
 ## Recorded results
 
-At the target main commit above:
+Latest verification (against the installed Hermes runtime):
 
-- Python suite: **107 passed**, no skips.
-- Node mock-SDK contract suite: **12 passed**, no skips.
-- Ruff correctness/import checks and formatting: passed.
-- JavaScript syntax and git whitespace checks: passed.
-- `hermes plugins validate`: passed, security scan safe, no core overrides, SDK-only Desktop surface.
-- Plugin Doctor: passed, zero model tools and four hooks.
-- Independent read-only review: passed with no established security or correctness defects; source and review-snapshot hashes were verified unchanged afterwards.
+- Python & host integration suite (`pytest` with `HERMES_TEST_SOURCE` / `HERMES_TEST_PYTHON`): **116 passed**, no skips.
+- Node mock-SDK contract suite (`node --experimental-vm-modules --test tests/test_desktop.mjs`): **16 passed**, no skips.
+- Ruff correctness/import checks (`E4,E7,E9,F,I`) and formatting (`ruff format --check`): passed (6 files already formatted).
+- JavaScript syntax (`node --check`) and git whitespace (`git diff --check`): passed.
+- `hermes plugins validate --install-deps` (isolated scratch `HERMES_HOME`): passed, security scan safe, no core overrides, SDK-only Desktop surface.
+- `hermes plugins doctor --ci` (isolated scratch `HERMES_HOME`): passed, zero model tools and four hooks.
 
-Live Desktop acceptance is now complete: **11 scenario checks passed** in one Playwright test against the pinned main commit above (36.1 seconds overall). The final Python and Node reruns also passed: **107 Python tests** and **12 mock-SDK tests**, with no skips. Changes remain uncommitted; no live profile was installed, changed or restarted.
+Prior live Desktop acceptance against the pinned main commit above (`7c1cc32e628aeab9fa72094a5a5854d705143da7`): **11 scenario checks passed** in one Playwright test (36.1 seconds overall) before the icon-only button refinement (`fb00ce7`) and subsequent review fixes. Capture fresh Desktop UI screenshots against the final catalog-pinned commit SHA for the catalog PR.
 
 ## Live Desktop acceptance
 

@@ -36,6 +36,7 @@ _INFORMATION_REQUEST = re.compile(
 _GUIDANCE_PATH = Path(__file__).resolve().parents[1] / "skills" / "ask" / "SKILL.md"
 _MAX_GUIDANCE_BYTES = 8192
 _MAX_LINEAGE_CHUNKS = 1000
+_MAX_PROTECTED_TURNS = 4096
 # A deliberately small frontmatter format, not a general YAML parser. Metadata
 # must match the shipped two plain scalar lines; nothing is evaluated.
 _GUIDANCE_HEADER = re.compile(
@@ -79,6 +80,20 @@ def _load_guidance():
 
 def _block(message):
     return {"action": "block", "message": message}
+
+
+def _extract_text_parts(user_message):
+    if isinstance(user_message, str):
+        return [user_message]
+    if isinstance(user_message, list):
+        return [
+            part["text"]
+            for part in user_message
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        ]
+    return []
 
 
 def _runtime_mode(session_id):
@@ -138,17 +153,31 @@ class AskMode:
         self._lineage_keys = OrderedDict()
         # Host turn IDs are unique across sessions and stable even when compaction changes the ID.
         # A slash command can change the next turn's mode, not this turn's restriction.
-        self._protected_turns = set()
+        self._protected_turns = OrderedDict()
         self._guidance, self._guidance_description = _load_guidance()
         self._context = _CONTEXT + ("\n\n" + self._guidance if self._guidance else "")
         self._skill_registered = False
+
+    def _register_command(self, name, handler, description, **kwargs):
+        try:
+            self.ctx.register_command(
+                name, handler, description, busy_policy="dispatch", **kwargs
+            )
+        except TypeError:
+            self.ctx.register_command(name, handler, description, **kwargs)
+
+    def _latch_turn(self, turn_id):
+        self._protected_turns[turn_id] = None
+        self._protected_turns.move_to_end(turn_id)
+        if len(self._protected_turns) > _MAX_PROTECTED_TURNS:
+            self._protected_turns.popitem(last=False)
 
     def register(self):
         self.ctx.register_hook("pre_llm_call", self.pre_llm_call)
         self.ctx.register_hook("pre_tool_call", self.pre_tool_call)
         self.ctx.register_hook("on_session_end", self.on_session_end)
         self.ctx.register_hook("on_session_reset", self.on_session_reset)
-        self.ctx.register_command(
+        self._register_command(
             "ask",
             self.command,
             "Answer questions and investigate evidence without executing commands or making changes.",
@@ -156,7 +185,7 @@ class AskMode:
             argument_mode="text",
         )
         for name, verb in (("a", "on"), ("am", "on"), ("w", "off"), ("wm", "off")):
-            self.ctx.register_command(
+            self._register_command(
                 name,
                 partial(self._command_alias, name, verb),
                 f"Alias for /ask {verb}.",
@@ -172,25 +201,28 @@ class AskMode:
                 "Ask skill discovery unavailable; tool restrictions and static guidance are unchanged."
             )
 
-    def _command_alias(self, name, verb, raw_args, *, session_id=""):
+    def _command_alias(self, name, verb, raw_args, *, session_id="", **kwargs):
         if raw_args.strip():
             return f"Usage: `/{name}` (alias for `/ask {verb}`; no arguments)."
         return self.command(verb, session_id=session_id)
 
     def _key(self, session_id):
         with self._lock:
-            if session_id in self._lineage_keys:
+            cached = self._lineage_keys.get(session_id)
+            if cached is not None:
                 self._lineage_keys.move_to_end(session_id)
-                return self._lineage_keys[session_id]
-            anchor = self._session_anchor(session_id)
-            key = "ask:" + sha256(anchor.encode("utf-8")).hexdigest()
-            # Only cache verified ancestry. A singleton can be a not-yet-persisted
-            # session; its actual parent may not be visible until admission.
-            if anchor != session_id:
+                return cached
+        anchor = self._session_anchor(session_id)
+        key = "ask:" + sha256(anchor.encode("utf-8")).hexdigest()
+        # Only cache verified ancestry. A singleton can be a not-yet-persisted
+        # session; its actual parent may not be visible until admission.
+        if anchor != session_id:
+            with self._lock:
                 self._lineage_keys[session_id] = key
+                self._lineage_keys.move_to_end(session_id)
                 if len(self._lineage_keys) > 256:
                     self._lineage_keys.popitem(last=False)
-            return key
+        return key
 
     def _enabled(self, key):
         value = self.ctx.state.get(key, False)
@@ -198,7 +230,7 @@ class AskMode:
             raise ValueError("Invalid Ask state")
         return value
 
-    def command(self, raw_args, *, session_id="", session_key=""):
+    def command(self, raw_args, *, session_id="", session_key="", **kwargs):
         if not session_id:
             return "Ask needs an existing session. Open a new chat or send a message to start one."
         text = raw_args.strip()
@@ -255,46 +287,48 @@ class AskMode:
         )
 
     def pre_llm_call(self, *, session_id="", turn_id="", user_message=None, **kwargs):
-        if isinstance(user_message, list):
-            user_message = "\n".join(
-                part["text"]
-                for part in user_message
-                if isinstance(part, dict)
-                and part.get("type") == "text"
-                and isinstance(part.get("text"), str)
-            )
-        start = isinstance(user_message, str) and user_message.startswith(_START_PREFIX)
-        inline = isinstance(user_message, str) and user_message.startswith(
-            (_INLINE_PREFIX, _START_PREFIX)
-        )
+        text_parts = _extract_text_parts(user_message)
+        start = any(part.startswith(_START_PREFIX) for part in text_parts)
+        inline = start or any(part.startswith(_INLINE_PREFIX) for part in text_parts)
+        combined_text = "\n".join(text_parts)
         if not session_id:
-            return _block(_STATE_BLOCK) if inline else None
+            with self._lock:
+                protected = bool(turn_id) and turn_id in self._protected_turns
+            return _block(_STATE_BLOCK) if (inline or protected) else None
         try:
+            key = self._key(session_id)
+            auto_candidate = False
             with self._lock:
                 if start:
-                    key = self._key(session_id)
                     # A first Desktop send has no session ID at compose time.
                     # Never overwrite an explicit off set before a queued send ran.
                     if self.ctx.state.get(key, None) is None:
                         self.ctx.state.set(key, True)
-                if (
-                    not inline
-                    and isinstance(user_message, str)
-                    and self.ctx.get_config("auto_detect", True) is True
-                    and _INFORMATION_REQUEST.search(user_message)
-                ):
-                    self.ctx.state.set(self._key(session_id), True)
-                if (
-                    not inline
-                    and turn_id not in self._protected_turns
-                    and not self._enabled(self._key(session_id))
-                ):
-                    return None
-                if not turn_id:
-                    return _block(_STATE_BLOCK)
-                self._protected_turns.add(turn_id)
+                already_protected = bool(turn_id) and turn_id in self._protected_turns
+                enabled = self._enabled(key)
+                if not inline and not already_protected and not enabled:
+                    auto_candidate = (
+                        bool(combined_text)
+                        and self.ctx.get_config("auto_detect", True) is True
+                        and bool(_INFORMATION_REQUEST.search(combined_text))
+                    )
+                    if not auto_candidate:
+                        return None
+                if not auto_candidate:
+                    if not turn_id:
+                        return _block(_STATE_BLOCK)
+                    self._latch_turn(turn_id)
             if self._runtime_mode(session_id) not in _STANDARD_MODES:
+                if auto_candidate:
+                    return None
                 return _block(_RUNTIME_BLOCK)
+            if auto_candidate:
+                with self._lock:
+                    if not turn_id:
+                        return _block(_STATE_BLOCK)
+                    if not self._enabled(key):
+                        self.ctx.state.set(key, True)
+                    self._latch_turn(turn_id)
         except Exception as exc:  # noqa: BLE001 - Hermes can skip a failing hook.
             _LOG.debug("Ask mode guard failed (%s)", type(exc).__name__)
             return _block(_STATE_BLOCK)
@@ -303,9 +337,11 @@ class AskMode:
     def pre_tool_call(self, *, tool_name="", session_id="", turn_id="", **kwargs):
         try:
             with self._lock:
-                active = turn_id in self._protected_turns or (
-                    bool(session_id) and self._enabled(self._key(session_id))
-                )
+                active = bool(turn_id) and turn_id in self._protected_turns
+            if not active and session_id:
+                key = self._key(session_id)
+                with self._lock:
+                    active = self._enabled(key)
             if not active or tool_name in allowed_tools(self.ctx.get_config):
                 return None
         except Exception as exc:  # noqa: BLE001 - Hermes can skip a failing hook.
@@ -320,14 +356,18 @@ class AskMode:
         # omit the turn ID; they do not identify a restriction we can release.
         if turn_id:
             with self._lock:
-                self._protected_turns.discard(turn_id)
+                self._protected_turns.pop(turn_id, None)
 
     def on_session_reset(self, *, old_session_id="", session_id="", **kwargs):
         # Different Hermes surfaces name the retired session differently. Never
         # use the route or new_session_id: gateway chats can reuse their route.
         retired = old_session_id or session_id
-        if retired:
+        if not retired:
+            return
+        try:
             key = self._key(retired)
             with self._lock:
                 if self._enabled(key):
                     self.ctx.state.set(key, False)
+        except Exception as exc:  # noqa: BLE001 - never leak raw errors from observer hook.
+            _LOG.debug("Ask mode reset cleanup unavailable (%s)", type(exc).__name__)
