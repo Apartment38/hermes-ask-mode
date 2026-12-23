@@ -62,7 +62,8 @@ async function command(target, text, interactive = false) {
 
 function modeIcon(enabled) {
   return jsx('svg', {
-    width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none',
+    width: '100%', height: '100%', viewBox: '0 0 24 24', fill: 'none',
+    style: { width: '100%', height: '100%' },
     stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round',
     strokeLinejoin: 'round', 'aria-hidden': true,
     'data-ask-icon': enabled ? 'circle-question' : 'circle-pen',
@@ -106,8 +107,10 @@ function AskToggle() {
     'aria-pressed': enabled,
     title: known ? `Ask mode is ${enabled ? 'on' : 'off'} for the focused chat. Click to toggle.` : 'Open a connected chat to use Ask Mode.',
     style: {
-      display: 'inline-flex', alignItems: 'center', gap: '0.3rem',
-      borderRadius: '999px', padding: '0.25rem 0.5rem',
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      width: 'var(--composer-control-size, 2.25rem)',
+      height: 'var(--composer-control-size, 2.25rem)',
+      borderRadius: '999px', padding: 0,
       color: enabled ? 'var(--ui-accent)' : 'var(--ui-text-secondary)',
     },
     onClick: async () => {
@@ -137,7 +140,7 @@ function AskToggle() {
         setPending(false);
       }
     },
-    children: [modeIcon(enabled), jsx('span', { children: known ? (enabled ? 'Ask' : 'Write') : 'Ask …' }, 'label')],
+    children: modeIcon(enabled),
   });
 }
 

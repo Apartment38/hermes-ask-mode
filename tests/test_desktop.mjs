@@ -155,12 +155,12 @@ test('the leading chip toggles verified backend state and both circular icons', 
   assert.equal(button.type, 'button');
   assert.equal(button.props['aria-pressed'], false);
   assert.match(button.props.title, /off/);
-  assert.equal(button.props.children[0].props['data-ask-icon'], 'circle-pen');
+  assert.equal(button.props.children.props['data-ask-icon'], 'circle-pen');
   await button.props.onClick();
   assert.equal(f.mode, true);
   button = f.render();
   assert.equal(button.props['aria-pressed'], true);
-  assert.equal(button.props.children[0].props['data-ask-icon'], 'circle-question');
+  assert.equal(button.props.children.props['data-ask-icon'], 'circle-question');
   await button.props.onClick();
   assert.equal(f.mode, false);
   assert.deepEqual(f.calls.map(call => call.params.command), ['ask', 'ask status', 'ask', 'ask status']);
